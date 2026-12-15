@@ -1,4 +1,4 @@
-"""macOS Keychain credential storage using the native `/usr/bin/security` tool."""
+"""System credential storage for macOS and Windows."""
 
 from __future__ import annotations
 
@@ -7,11 +7,12 @@ import sys
 from typing import Optional
 
 KEYCHAIN_SERVICE = "neu-ipgw"
+STORE_NAME = "Windows 凭据管理器" if sys.platform == "win32" else "macOS 钥匙串"
 SECURITY_BIN = "/usr/bin/security"
 
 
 class KeychainError(RuntimeError):
-    """Raised when reading or writing macOS Keychain fails."""
+    """Raised when accessing the system credential store fails."""
 
 
 def _ensure_macos() -> None:
@@ -20,10 +21,14 @@ def _ensure_macos() -> None:
 
 
 def set_password(username: str, password: str, service: str = KEYCHAIN_SERVICE) -> None:
-    """Save or update the campus network password in macOS Keychain."""
-    _ensure_macos()
+    """Save or update the campus network password."""
     if not username or not password:
         raise KeychainError("用户名和密码不能为空")
+    if sys.platform == "win32":
+        from neu_ipgw import wincred
+
+        return wincred.write(f"{service}:{username}", username, password)
+    _ensure_macos()
 
     proc = subprocess.run(
         [
@@ -47,10 +52,14 @@ def set_password(username: str, password: str, service: str = KEYCHAIN_SERVICE) 
 
 
 def get_password(username: str, service: str = KEYCHAIN_SERVICE) -> Optional[str]:
-    """Retrieve password for `username` from macOS Keychain, or None if not found."""
-    _ensure_macos()
+    """Retrieve a password, or None if not found."""
     if not username:
         return None
+    if sys.platform == "win32":
+        from neu_ipgw import wincred
+
+        return wincred.read(f"{service}:{username}")
+    _ensure_macos()
 
     proc = subprocess.run(
         [
@@ -76,10 +85,14 @@ def get_password(username: str, service: str = KEYCHAIN_SERVICE) -> Optional[str
 
 
 def delete_password(username: str, service: str = KEYCHAIN_SERVICE) -> bool:
-    """Remove stored password from macOS Keychain. Returns True if removed."""
-    _ensure_macos()
+    """Return True if the stored password was removed."""
     if not username:
         return False
+    if sys.platform == "win32":
+        from neu_ipgw import wincred
+
+        return wincred.delete(f"{service}:{username}")
+    _ensure_macos()
 
     proc = subprocess.run(
         [

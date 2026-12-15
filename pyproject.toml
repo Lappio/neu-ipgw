@@ -5,14 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "neu-ipgw"
 version = "0.1.0"
-description = "NEU campus network (ipgw.neu.edu.cn) SSO CLI with native macOS Clash TUN & Fake-IP bypass"
+description = "NEU campus network SSO CLI for Windows and macOS with Clash TUN and Fake-IP support"
 readme = "README.md"
 license = { text = "MIT" }
 authors = [
   { name = "Lappio" }
 ]
 requires-python = ">=3.9"
-keywords = ["neu", "ipgw", "srun", "campus-network", "clash", "tun", "macos", "cli"]
+keywords = ["neu", "ipgw", "srun", "campus-network", "clash", "tun", "macos", "windows", "cli"]
 dependencies = []
 
 [project.urls]

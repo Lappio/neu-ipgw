@@ -1,6 +1,6 @@
 """Non-sensitive local configuration management for neu-ipgw.
 
-Passwords are NEVER stored here; they live exclusively in macOS Keychain.
+Passwords are kept in the system credential store.
 """
 
 from __future__ import annotations

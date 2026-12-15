@@ -18,7 +18,7 @@ from neu_ipgw.gateway import (
     GatewayError,
     GatewayStatus,
 )
-from neu_ipgw.keychain import KeychainError, delete_password, get_password, set_password
+from neu_ipgw.keychain import STORE_NAME, KeychainError, delete_password, get_password, set_password
 from neu_ipgw.net_bypass import (
     DirectSession,
     NetworkBypassError,
@@ -67,7 +67,7 @@ def _print_status(status: GatewayStatus) -> None:
     if status.remain_bytes:
         print(f"剩余免费  : {_format_bytes(status.remain_bytes)}")
     print(f"在线时长  : {_format_duration(status.sum_seconds)}")
-    print(f"账户余额  : ¥{status.balance:.2f}")
+    print(f"账户余额  : {status.balance:.2f} 元")
     if status.online_device_total:
         print(f"在线设备  : {status.online_device_total}")
 
@@ -76,7 +76,7 @@ def _make_session(cfg: AppConfig, interface_override: Optional[str] = None) -> D
     iface = interface_override or cfg.interface
     snap = detect_network_snapshot(preferred_iface=iface)
     return DirectSession(
-        iface=snap.physical_iface,
+        iface=snap.bind_iface,
         dhcp_dns_servers=snap.dhcp_dns_servers,
         cached_ips=cfg.cached_ips,
     )
@@ -124,7 +124,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
     save_config(cfg)
 
     print(f"配置已保存到 {DEFAULT_CONFIG_PATH}")
-    print(f"密码已安全写入 macOS 钥匙串（服务名: neu-ipgw, 账号: {username}）")
+    print(f"密码已安全写入 {STORE_NAME}（服务名: neu-ipgw, 账号: {username}）")
     print("现在可以运行 `neu-ipgw login` 连接校园网，或运行 `neu-ipgw doctor` 检查代理/TUN 绕过状态。")
     return 0
 
@@ -139,9 +139,9 @@ def cmd_login(args: argparse.Namespace) -> int:
     password = get_password(username)
     if not password:
         if sys.stdin.isatty():
-            password = getpass.getpass(f"钥匙串中未找到 {username} 的密码，请输入: ")
+            password = getpass.getpass(f"{STORE_NAME}中未找到 {username} 的密码，请输入: ")
         if not password:
-            print("未获取到密码，请先运行 `neu-ipgw setup` 将密码存入钥匙串。", file=sys.stderr)
+            print(f"未获取到密码，请先运行 `neu-ipgw setup` 将密码存入{STORE_NAME}。", file=sys.stderr)
             return 1
 
     session = _make_session(cfg, interface_override=args.interface)
@@ -200,10 +200,15 @@ def cmd_forget(args: argparse.Namespace) -> int:
         return 1
     removed = delete_password(username)
     if removed:
-        print(f"已从 macOS 钥匙串删除账号 {username} 的密码。")
+        print(f"已从 {STORE_NAME}删除账号 {username} 的密码。")
     else:
-        print(f"macOS 钥匙串中未找到账号 {username} 的记录。")
+        print(f"{STORE_NAME}中未找到账号 {username} 的记录。")
     return 0
+
+
+def _proxy_endpoints(proxies: dict) -> dict:
+    """Keep proxy credentials out of diagnostic output."""
+    return {key: value.rsplit("@", 1)[-1] for key, value in proxies.items()}
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -214,15 +219,17 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"配置文件       : {DEFAULT_CONFIG_PATH} ({'已存在' if DEFAULT_CONFIG_PATH.exists() else '未初始化'})")
     print(f"默认账号       : {cfg.username or '(未配置)'}  |  默认 ac_id: {cfg.ac_id}")
     print(f"物理网卡       : {snap.physical_iface or '(未检测到)'}")
+    if snap.interface_index is not None:
+        print(f"接口索引       : {snap.interface_index}")
     print(f"物理 IPv4      : {snap.physical_ipv4 or '(无)'}")
     print(f"物理 IPv6      : {snap.physical_ipv6 or '(无)'}")
-    print(f"TUN 虚拟网卡   : {', '.join(snap.tun_ifaces) if snap.tun_ifaces else '(未检测到)'}")
-    print(f"DHCP DNS       : {', '.join(snap.dhcp_dns_servers) if snap.dhcp_dns_servers else '(未检测到)'}")
-    print(f"系统代理       : {snap.system_proxies or '(未开启)'}")
-    print(f"环境变量代理   : {snap.env_proxies or '(未设置)'}")
+    print(f"虚拟网卡       : {', '.join(snap.tun_ifaces) if snap.tun_ifaces else '(未检测到)'}")
+    print(f"网卡 DNS       : {', '.join(snap.dhcp_dns_servers) if snap.dhcp_dns_servers else '(未检测到)'}")
+    print(f"系统代理       : {_proxy_endpoints(snap.system_proxies) or '(未开启)'}")
+    print(f"环境变量代理   : {_proxy_endpoints(snap.env_proxies) or '(未设置)'}")
 
     session = DirectSession(
-        iface=snap.physical_iface,
+        iface=snap.bind_iface,
         dhcp_dns_servers=snap.dhcp_dns_servers,
         cached_ips=cfg.cached_ips,
     )
@@ -244,7 +251,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
         print(f"  {host:18s} 系统解析: {sys_ip}{sys_note}  |  直连绕过: {direct_str}")
 
-    print("\n--- 网关与统一认证直连探测（IPv4 + IP_BOUND_IF）---")
+    print("\n--- 网关与统一认证直连探测（IPv4 + 网卡绑定）---")
     client = GatewayClient(session, ac_id=cfg.ac_id)
     try:
         st = client.get_status()
@@ -294,39 +301,39 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_setup = sub.add_parser("setup", help="初始化配置并将密码存入 macOS 钥匙串")
+    p_setup = sub.add_parser("setup", help=f"初始化配置并将密码存入 {STORE_NAME}")
     p_setup.add_argument("-u", "--username", help="学号/工资号")
     p_setup.add_argument("--ac-id", type=int, default=None, help="默认 ac_id（默认 15）")
-    p_setup.add_argument("-i", "--interface", help="指定物理网卡（如 en0，默认自动识别）")
+    p_setup.add_argument("-i", "--interface", help="指定物理网卡（如 WLAN、以太网、Windows 接口索引或 en0，默认自动识别）")
     p_setup.set_defaults(func=cmd_setup)
 
     p_login = sub.add_parser("login", help="通过统一身份认证登录校园网")
     p_login.add_argument("-u", "--username", help="覆盖配置中的账号")
     p_login.add_argument("--ac-id", type=int, default=None, help="指定 ac_id（默认自动探测，失败回退 15）")
-    p_login.add_argument("-i", "--interface", help="指定物理网卡（如 en0）")
+    p_login.add_argument("-i", "--interface", help="指定物理网卡（如 WLAN、以太网、Windows 接口索引或 en0）")
     p_login.add_argument("-f", "--force", action="store_true", help="即使当前已在线也强制重新执行 SSO 登录")
     p_login.set_defaults(func=cmd_login)
 
     p_status = sub.add_parser("status", help="直连查询当前校园网在线状态与流量余额")
-    p_status.add_argument("-i", "--interface", help="指定物理网卡（如 en0）")
+    p_status.add_argument("-i", "--interface", help="指定物理网卡（如 WLAN、以太网、Windows 接口索引或 en0）")
     p_status.add_argument("--json", action="store_true", help="以原始 JSON 输出")
     p_status.set_defaults(func=cmd_status)
 
     p_logout = sub.add_parser("logout", help="断开当前校园网连接")
     p_logout.add_argument("-u", "--username", help="指定要下线的账号（默认读取当前在线账号）")
     p_logout.add_argument("--ac-id", type=int, default=None, help="指定 ac_id（默认 15）")
-    p_logout.add_argument("-i", "--interface", help="指定物理网卡（如 en0）")
+    p_logout.add_argument("-i", "--interface", help="指定物理网卡（如 WLAN、以太网、Windows 接口索引或 en0）")
     p_logout.add_argument("--sso", action="store_true", help="同时注销统一身份认证会话")
     p_logout.set_defaults(func=cmd_logout)
 
     p_doctor = sub.add_parser("doctor", help="诊断物理网卡、Clash TUN、Fake-IP 与网关直连状态")
-    p_doctor.add_argument("-i", "--interface", help="指定物理网卡（如 en0）")
+    p_doctor.add_argument("-i", "--interface", help="指定物理网卡（如 WLAN、以太网、Windows 接口索引或 en0）")
     p_doctor.set_defaults(func=cmd_doctor)
 
     p_rules = sub.add_parser("clash-rules", help="输出 Clash / Mihomo 校园网直连与 fake-ip-filter 建议配置")
     p_rules.set_defaults(func=cmd_clash_rules)
 
-    p_forget = sub.add_parser("forget", help="从 macOS 钥匙串删除已保存的密码")
+    p_forget = sub.add_parser("forget", help=f"从 {STORE_NAME}删除已保存的密码")
     p_forget.add_argument("-u", "--username", help="指定要删除密码的账号")
     p_forget.set_defaults(func=cmd_forget)
 
