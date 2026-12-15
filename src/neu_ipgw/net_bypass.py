@@ -1,12 +1,4 @@
-"""Network transport that bypasses env proxy, macOS system proxy, and Clash TUN/Fake-IP.
-
-Key mechanisms on macOS:
-1. Direct http.client connections completely ignore HTTP_PROXY / ALL_PROXY and macOS _scproxy.
-2. Sockets are forced to IPv4 (AF_INET) and bound to the active physical interface via
-   IP_BOUND_IF (Darwin option 25), bypassing utun* virtual NICs used by Clash TUN mode.
-3. DNS A-record lookups are sent directly over UDP bound to the physical interface toward
-   the interface's DHCP DNS server (from `ipconfig`), avoiding Clash Fake-IP (198.18.0.0/15).
-"""
+"""Direct IPv4 transport using the selected macOS or Windows adapter for DNS and HTTP."""
 
 from __future__ import annotations
 
@@ -14,6 +6,7 @@ import gzip
 import http.client
 import http.cookiejar
 import ipaddress
+import json
 import os
 import re
 import secrets
@@ -30,6 +23,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 # Darwin <netinet/in.h>: #define IP_BOUND_IF 25
 DARWIN_IP_BOUND_IF = 25
+WINDOWS_IP_UNICAST_IF = 31
 
 VIRTUAL_IFACE_PREFIXES = (
     "utun",
@@ -114,6 +108,12 @@ class NetworkSnapshot:
     dhcp_dns_servers: List[str] = field(default_factory=list)
     system_proxies: Dict[str, str] = field(default_factory=dict)
     env_proxies: Dict[str, str] = field(default_factory=dict)
+    interface_index: Optional[int] = None
+
+    @property
+    def bind_iface(self) -> Optional[str]:
+        # Windows display names are not Winsock interface names.
+        return str(self.interface_index) if self.interface_index is not None else self.physical_iface
 
 
 def parse_scutil_nwi(output: str) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]], List[str]]:
@@ -192,7 +192,9 @@ def get_dhcp_dns_servers(iface: str) -> List[str]:
 
 
 def get_system_proxies() -> Dict[str, str]:
-    """Read macOS system proxy configuration from `scutil --proxy`."""
+    """Read system proxy configuration separately from environment variables."""
+    if sys.platform == "win32":
+        return getattr(urllib.request, "getproxies_registry", dict)()
     out = _run_cmd(["/usr/sbin/scutil", "--proxy"])
     kv: Dict[str, str] = {}
     for line in out.splitlines():
@@ -215,12 +217,88 @@ def get_env_proxies() -> Dict[str, str]:
     return {k: os.environ[k] for k in keys if os.environ.get(k)}
 
 
+def _windows_adapters() -> List[dict]:
+    """Read live interfaces in one PowerShell invocation, without interpolating user input."""
+    script = r"""
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$ErrorActionPreference = 'Stop'
+$hardware = @{}
+try {
+    foreach ($a in Get-NetAdapter) { $hardware[[int]$a.ifIndex] = $a.HardwareInterface }
+} catch {
+    # CIM may be unavailable to restricted users. Fall back to .NET below.
+}
+$rows = foreach ($a in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+    if ($a.OperationalStatus -ne 'Up' -or $a.NetworkInterfaceType -eq 'Loopback' -or
+        !$a.Supports([Net.NetworkInformation.NetworkInterfaceComponent]::IPv4)) { continue }
+    $p = $a.GetIPProperties()
+    $index = $p.GetIPv4Properties().Index
+    $physical = $hardware[$index]
+    if ($null -eq $physical) {
+        $physical = $a.NetworkInterfaceType -in 'Ethernet','Wireless80211' -and
+            "$($a.Name) $($a.Description)" -notmatch 'virtual|vethernet|vpn|wintun|tap-windows|tun(nel)?\b|clash|mihomo|tailscale|wireguard|zerotier|vmware'
+    }
+    [pscustomobject]@{
+        name = $a.Name
+        index = $index
+        hardware = $physical
+        gateway = @($p.GatewayAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' }).Count -gt 0
+        ipv4 = @($p.UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' } | ForEach-Object { $_.Address.ToString() })
+        ipv6 = @($p.UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetworkV6' } | ForEach-Object { $_.Address.ToString() })
+        dns = @($p.DnsAddresses | ForEach-Object { $_.ToString() })
+    }
+}
+ConvertTo-Json -InputObject @($rows) -Compress -Depth 3
+"""
+    powershell = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                              "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    try:
+        proc = subprocess.run(
+            [powershell, "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, encoding="utf-8-sig", timeout=12, check=True,
+        )
+        # Windows PowerShell can serialize @($null) as [null] when offline.
+        return [row for row in json.loads(proc.stdout) if row is not None]
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise NetworkBypassError("读取 Windows 网卡失败，请检查 Windows PowerShell 是否可用") from exc
+
+
+def _select_windows_adapter(snap: NetworkSnapshot, preferred: Optional[str]) -> None:
+    candidates = []
+    for adapter in _windows_adapters():
+        name = adapter["name"]
+        if not adapter["hardware"]:
+            snap.tun_ifaces.append(name)
+            continue
+        if preferred and preferred.casefold() not in (name.casefold(), str(adapter["index"])):
+            continue
+        ipv4 = next((ip for ip in adapter["ipv4"]
+                     if not is_fake_ip(ip) and not ip.startswith("169.254.")), None)
+        if ipv4:
+            candidates.append((adapter, ipv4))
+    if not candidates:
+        hint = f"（指定网卡 {preferred}）" if preferred else ""
+        raise NetworkBypassError(f"未找到有可用 IPv4 的物理网卡{hint}，请连接校园网或用 -i 指定网卡")
+
+    # Prefer an adapter with an IPv4 gateway, retaining Windows order for ties.
+    adapter, snap.physical_ipv4 = max(candidates, key=lambda pair: bool(pair[0].get("gateway")))
+    snap.physical_iface = adapter["name"]
+    snap.interface_index = adapter["index"]
+    snap.physical_ipv6 = next((ip for ip in adapter.get("ipv6", [])
+                               if not ipaddress.IPv6Address(ip).is_link_local), None)
+    snap.dhcp_dns_servers = [ip for ip in adapter["dns"] if not is_fake_ip(ip)]
+
+
 def detect_network_snapshot(preferred_iface: Optional[str] = None) -> NetworkSnapshot:
     """Inspect active physical interface, TUN interfaces, DHCP DNS, and proxies."""
     snap = NetworkSnapshot(
         system_proxies=get_system_proxies(),
         env_proxies=get_env_proxies(),
     )
+
+    if sys.platform == "win32":
+        _select_windows_adapter(snap, preferred_iface)
+        return snap
 
     nwi = _run_cmd(["/usr/sbin/scutil", "--nwi"])
     ipv4_ifaces, ipv6_ifaces, tun_ifaces = parse_scutil_nwi(nwi)
@@ -341,10 +419,14 @@ def parse_dns_a_response(packet: bytes, expected_txid: int) -> List[str]:
 
 
 def bind_socket_to_interface(sock: socket.socket, iface: Optional[str]) -> None:
-    """Bind an IPv4 socket to a specific physical network interface on macOS."""
+    """Select the outbound interface for an IPv4 TCP or UDP socket."""
     if not iface:
         return
-    if sys.platform == "darwin":
+    if sys.platform == "win32":
+        # Winsock requires the IPv4 interface index in network byte order.
+        if_idx = int(iface) if iface.isdecimal() else socket.if_nametoindex(iface)
+        sock.setsockopt(socket.IPPROTO_IP, WINDOWS_IP_UNICAST_IF, struct.pack("!I", if_idx))
+    elif sys.platform == "darwin":
         if_idx = socket.if_nametoindex(iface)
         sock.setsockopt(socket.IPPROTO_IP, DARWIN_IP_BOUND_IF, struct.pack("I", if_idx))
 
@@ -555,7 +637,7 @@ class DirectSession:
     ) -> None:
         if iface is None and dhcp_dns_servers is None:
             snap = detect_network_snapshot()
-            self.iface = snap.physical_iface
+            self.iface = snap.bind_iface
             dns_servers = snap.dhcp_dns_servers
         else:
             self.iface = iface
